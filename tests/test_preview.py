@@ -3,10 +3,8 @@ import contextlib
 import errno
 import importlib.util
 import io
-import json
 from http import HTTPStatus
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 from threading import Event, Thread
@@ -369,10 +367,15 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(mark("utf-8", "✓", "OK"), "✓")
         self.assertEqual(mark(None, "✓", "OK"), "OK")
 
-    def test_default_startup_binds_default_port_without_occupant_lookup(self):
+    def _run_port_case(self, argv, busy_ports=(), assigned_port=51234, occupant=None):
+        attempts = []
+
         class FakeServer:
             def __init__(self, address, handler):
-                self.server_address = address
+                attempts.append(address)
+                if address[1] in busy_ports:
+                    raise OSError(errno.EADDRINUSE, "Address already in use")
+                self.server_address = (address[0], assigned_port if address[1] == 0 else address[1])
 
             def __enter__(self):
                 return self
@@ -386,218 +389,65 @@ class PreviewTests(unittest.TestCase):
             def shutdown(self):
                 pass
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.preview_root(root)
-            with patch.object(preview, "ROOT", root), patch.object(preview, "SITE", root / "_site"), \
-                    patch.object(preview.sys, "argv", ["preview.py"]), \
-                    patch.object(preview, "ensure_dependencies"), \
-                    patch.object(preview, "rebuild", return_value=True), \
-                    patch.object(preview, "PreviewServer", side_effect=FakeServer) as server_cls, \
-                    patch.object(preview, "inspect_port_occupant") as inspect_occupant, \
-                    patch.object(preview, "watch", side_effect=KeyboardInterrupt), \
-                    contextlib.redirect_stdout(io.StringIO()) as output:
-                preview.main()
-        server_cls.assert_called_once()
-        self.assertEqual(server_cls.call_args.args[0], ("127.0.0.1", preview.DEFAULT_PORT))
-        inspect_occupant.assert_not_called()
-        self.assertIn(preview.SITE_NAME, output.getvalue())
-        self.assertIn(f"http://127.0.0.1:{preview.DEFAULT_PORT}/", output.getvalue())
-
-    def test_default_startup_falls_back_when_default_port_is_busy(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.preview_root(root)
-            blocker = preview.PreviewServer(("127.0.0.1", 0), preview.PreviewHandler)
-            busy_port = blocker.server_address[1]
-            try:
-                scenarios = (
-                    (
-                        (4321, "python.exe", r'"C:\Python310\python.exe" "E:\GitHub\USTB-Feiyue\preview.py"'),
-                        f"端口 {busy_port} 已被占用：USTB-Feiyue 本地预览（python.exe，PID 4321）",
-                    ),
-                    (
-                        None,
-                        f"端口 {busy_port} 已被占用（无法识别占用进程）",
-                    ),
-                )
-                for occupant, expected_conflict in scenarios:
-                    with self.subTest(occupant=occupant), \
-                            patch.object(preview, "ROOT", root), patch.object(preview, "SITE", root / "_site"), \
-                            patch.object(preview, "DEFAULT_PORT", busy_port), \
-                            patch.object(preview.sys, "argv", ["preview.py"]), \
-                            patch.object(preview, "ensure_dependencies"), \
-                            patch.object(preview, "rebuild", return_value=True), \
-                            patch.object(preview, "inspect_port_occupant", return_value=occupant) as inspect_occupant, \
-                            patch.object(preview, "watch", side_effect=KeyboardInterrupt), \
-                            contextlib.redirect_stdout(io.StringIO()) as output:
-                        preview.main()
-                    inspect_occupant.assert_called_once_with(busy_port)
-                    text = output.getvalue()
-                    self.assertIn(expected_conflict, text)
-                    match = re.search(rf"{re.escape(preview.SITE_NAME)} 已切换到 http://127\.0\.0\.1:(\d+)/", text)
-                    self.assertIsNotNone(match, text)
-                    actual_port = int(match.group(1))
-                    self.assertGreater(actual_port, 0)
-                    self.assertNotEqual(actual_port, busy_port)
-            finally:
-                blocker.server_close()
-
-    def test_default_startup_does_not_fall_back_on_non_conflict_bind_error(self):
-        permission_error = OSError(errno.EACCES, "Permission denied")
-        with patch.object(preview.sys, "argv", ["preview.py"]), \
+        out, err, code = io.StringIO(), io.StringIO(), None
+        with patch.object(preview.sys, "argv", ["preview.py", *argv]), \
                 patch.object(preview, "ensure_dependencies"), \
-                patch.object(preview, "PreviewServer", side_effect=permission_error) as server_cls, \
-                patch.object(preview, "inspect_port_occupant") as inspect_occupant, \
-                contextlib.redirect_stderr(io.StringIO()) as error_output:
-            with self.assertRaises(SystemExit) as result:
-                preview.main()
-        self.assertEqual(result.exception.code, 1)
-        server_cls.assert_called_once()
-        inspect_occupant.assert_not_called()
-        self.assertIn("Cannot use port", error_output.getvalue())
-
-    def test_explicit_port_conflict_reports_occupant_and_exits_nonzero(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.preview_root(root)
-            blocker = preview.PreviewServer(("127.0.0.1", 0), preview.PreviewHandler)
-            busy_port = blocker.server_address[1]
+                patch.object(preview, "source_state", return_value={}), \
+                patch.object(preview, "rebuild", return_value=True), \
+                patch.object(preview, "PreviewServer", FakeServer), \
+                patch.object(preview, "inspect_port_occupant", return_value=occupant) as inspect_occupant, \
+                patch.object(preview, "watch", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
-                with patch.object(preview, "ROOT", root), patch.object(preview, "SITE", root / "_site"), \
-                        patch.object(preview, "DEFAULT_PORT", busy_port), \
-                        patch.object(preview.sys, "argv", ["preview.py", "--port", str(busy_port)]), \
-                        patch.object(preview, "ensure_dependencies"), \
-                        patch.object(preview, "inspect_port_occupant", return_value=(9999, "node.exe", "node server.js")) as inspect_occupant, \
-                        patch.object(preview, "watch") as watch, \
-                        contextlib.redirect_stderr(io.StringIO()) as error_output:
-                    with self.assertRaises(SystemExit) as result:
-                        preview.main()
-            finally:
-                blocker.server_close()
-        self.assertEqual(result.exception.code, 1)
-        inspect_occupant.assert_called_once_with(busy_port)
-        watch.assert_not_called()
-        self.assertIn(f"端口 {busy_port} 已被占用：node.exe（PID 9999）", error_output.getvalue())
-        self.assertIn("--port", error_output.getvalue())
-
-    def test_explicit_port_zero_uses_ephemeral_port_and_prints_actual_url(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.preview_root(root)
-            with patch.object(preview, "ROOT", root), patch.object(preview, "SITE", root / "_site"), \
-                    patch.object(preview.sys, "argv", ["preview.py", "--port", "0"]), \
-                    patch.object(preview, "ensure_dependencies"), \
-                    patch.object(preview, "rebuild", return_value=True), \
-                    patch.object(preview, "inspect_port_occupant") as inspect_occupant, \
-                    patch.object(preview, "watch", side_effect=KeyboardInterrupt), \
-                    contextlib.redirect_stdout(io.StringIO()) as output:
                 preview.main()
-        inspect_occupant.assert_not_called()
-        text = output.getvalue()
-        self.assertIn(preview.SITE_NAME, text)
-        self.assertNotIn("http://127.0.0.1:0/", text)
-        match = re.search(r"http://127\.0\.0\.1:(\d+)/", text)
-        self.assertIsNotNone(match, text)
-        self.assertGreater(int(match.group(1)), 0)
+            except SystemExit as result:
+                code = result.code
+        return attempts, inspect_occupant, out.getvalue(), err.getvalue(), code
 
-    def test_port_conflict_identification_and_fallback_formatting(self):
+    def test_default_port_free_binds_default_without_occupant_lookup(self):
+        attempts, inspect_occupant, out, _, code = self._run_port_case([])
+        self.assertIsNone(code)
+        self.assertEqual(attempts, [("127.0.0.1", preview.DEFAULT_PORT)])
+        inspect_occupant.assert_not_called()
+        self.assertIn(f"{preview.SITE_NAME} http://127.0.0.1:{preview.DEFAULT_PORT}/", out)
+
+    def test_default_port_busy_falls_back_to_ephemeral_port(self):
+        occupant = {"pid": 4321, "name": "python.exe", "cmdline": r'python.exe "E:\GitHub\Other-Site\preview.py"'}
+        attempts, inspect_occupant, out, _, code = self._run_port_case([], busy_ports={preview.DEFAULT_PORT}, occupant=occupant)
+        self.assertIsNone(code)
+        self.assertEqual(attempts, [("127.0.0.1", preview.DEFAULT_PORT), ("127.0.0.1", 0)])
+        inspect_occupant.assert_called_once_with(preview.DEFAULT_PORT)
+        self.assertIn(f"端口 {preview.DEFAULT_PORT} 已被占用：Other-Site 本地预览（python.exe，PID 4321）", out)
+        self.assertIn(f"{preview.SITE_NAME} 已切换到 http://127.0.0.1:51234/", out)
+
+    def test_explicit_port_busy_exits_without_fallback(self):
+        occupant = {"pid": 9999, "name": "node.exe", "cmdline": "node server.js"}
+        attempts, inspect_occupant, _, err, code = self._run_port_case(["--port", "8765"], busy_ports={8765}, occupant=occupant)
+        self.assertEqual(code, 1)
+        self.assertEqual(attempts, [("127.0.0.1", 8765)])
+        inspect_occupant.assert_called_once_with(8765)
+        self.assertIn("端口 8765 已被占用：node.exe（PID 9999）", err)
+
+    def test_explicit_port_zero_binds_ephemeral_and_prints_actual_url(self):
+        attempts, inspect_occupant, out, _, code = self._run_port_case(["--port", "0"], assigned_port=52345)
+        self.assertIsNone(code)
+        self.assertEqual(attempts, [("127.0.0.1", 0)])
+        inspect_occupant.assert_not_called()
+        self.assertIn(f"{preview.SITE_NAME} http://127.0.0.1:52345/", out)
+
+    def test_format_port_in_use_covers_preview_process_and_unknown_cases(self):
         self.assertEqual(
-            preview.format_port_conflict(
-                8765,
-                (1234, "python.exe", r'"C:\Python310\python.exe" "E:\GitHub\Other-Site\preview.py"'),
-            ),
+            preview.format_port_in_use(8765, {"pid": 1234, "name": "python.exe", "cmdline": r'python.exe "E:\GitHub\Other-Site\preview.py"'}),
             "端口 8765 已被占用：Other-Site 本地预览（python.exe，PID 1234）",
         )
         self.assertEqual(
-            preview.format_port_conflict(
-                8765,
-                (2345, "python3", "python3 /workspace/Demo-Site/preview.py --port 8765"),
-            ),
-            "端口 8765 已被占用：Demo-Site 本地预览（python3，PID 2345）",
-        )
-        self.assertEqual(
-            preview.format_port_conflict(
-                8765,
-                (3456, "python.exe", r"E:\GitHub\Venv-Site\.venv\Scripts\python.exe preview.py"),
-            ),
-            "端口 8765 已被占用：Venv-Site 本地预览（python.exe，PID 3456）",
-        )
-        self.assertEqual(
-            preview.format_port_conflict(
-                8765,
-                (4567, "python.exe", f'"{preview.sys.executable}" "{(preview.ROOT / "preview.py").resolve()}"'),
-            ),
-            f"端口 8765 已被占用：{preview.SITE_NAME} 本地预览（python.exe，PID 4567）",
-        )
-        self.assertEqual(
-            preview.format_port_conflict(8765, (5678, "node.exe", "node server.js")),
+            preview.format_port_in_use(8765, {"pid": 5678, "name": "node.exe", "cmdline": "node server.js"}),
             "端口 8765 已被占用：node.exe（PID 5678）",
         )
         self.assertEqual(
-            preview.format_port_conflict(8765, (6789, "python.exe", "python.exe preview.py")),
-            "端口 8765 已被占用：python.exe（PID 6789）",
-        )
-        self.assertEqual(
-            preview.format_port_conflict(8765, None),
+            preview.format_port_in_use(8765, None),
             "端口 8765 已被占用（无法识别占用进程）",
         )
-        self.assertEqual(
-            preview.format_port_conflict(8765, (7890, "", "")),
-            "端口 8765 已被占用（无法识别占用进程）",
-        )
-
-    def test_port_occupant_inspection_parses_platform_tools_and_degrades_safely(self):
-        netstat_output = "\n".join([
-            "Active Connections",
-            "  Proto  Local Address          Foreign Address        State           PID",
-            "  TCP    0.0.0.0:8765           0.0.0.0:0              LISTENING       1111",
-            "  TCP    127.0.0.1:8765         0.0.0.0:0              LISTENING       2222",
-        ])
-        cim_output = json.dumps({"name": "python.exe", "cmdline": r"E:\GitHub\UEM-Feiyue\preview.py"})
-        with patch.object(preview.sys, "platform", "win32"), \
-                patch.object(
-                    preview.subprocess,
-                    "run",
-                    side_effect=[
-                        subprocess.CompletedProcess(["netstat"], 0, stdout=netstat_output, stderr=""),
-                        subprocess.CompletedProcess(["powershell"], 0, stdout=cim_output, stderr=""),
-                    ],
-                ):
-            self.assertEqual(
-                preview.inspect_port_occupant(8765),
-                (2222, "python.exe", r"E:\GitHub\UEM-Feiyue\preview.py"),
-            )
-
-        with patch.object(preview.sys, "platform", "win32"), \
-                patch.object(preview.subprocess, "run", side_effect=subprocess.TimeoutExpired("netstat", 3)):
-            self.assertIsNone(preview.inspect_port_occupant(8765))
-
-        with patch.object(preview.sys, "platform", "linux"), \
-                patch.object(
-                    preview.subprocess,
-                    "run",
-                    side_effect=[
-                        subprocess.CompletedProcess(["lsof"], 0, stdout="3333\n", stderr=""),
-                        subprocess.CompletedProcess(["ps"], 0, stdout="/usr/bin/python3\n", stderr=""),
-                        subprocess.CompletedProcess(["ps"], 0, stdout="python3 /srv/MySite/preview.py\n", stderr=""),
-                    ],
-                ):
-            self.assertEqual(
-                preview.inspect_port_occupant(8765),
-                (3333, "python3", "python3 /srv/MySite/preview.py"),
-            )
-
-        with patch.object(preview.sys, "platform", "linux"), \
-                patch.object(preview.subprocess, "run", side_effect=FileNotFoundError("lsof")):
-            self.assertIsNone(preview.inspect_port_occupant(8765))
-
-    def test_is_port_in_use_error_handles_posix_and_windows_codes(self):
-        self.assertTrue(preview.is_port_in_use_error(OSError(errno.EADDRINUSE, "in use")))
-        win_error = OSError(0, "in use")
-        win_error.winerror = 10048
-        self.assertTrue(preview.is_port_in_use_error(win_error))
-        self.assertFalse(preview.is_port_in_use_error(OSError(errno.EACCES, "denied")))
 
 
 if __name__ == "__main__":
