@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Build, verify and serve the complete website locally (Python 3.10+)."""
 import argparse
+import errno
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+import json
 from pathlib import Path
 from importlib.metadata import PackageNotFoundError, version
 import itertools
 import os
+import re
+import shlex
 import venv
 import subprocess
 import sys
@@ -21,12 +25,18 @@ from scripts import site_build
 
 ROOT = Path(__file__).resolve().parent
 SITE = ROOT / "_site"
+SITE_NAME = "UEM-Feiyue"
+DEFAULT_PORT = 8765
 SERVING_LOCK = RLock()
 REQUIREMENTS = tuple(line.strip() for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
                      if line.strip() and not line.lstrip().startswith("#")) if (ROOT / "requirements.txt").is_file() else ()
 CHECK_FLAG = "--check-dependencies"
-GREEN, RED, DIM, CYAN = "32", "31", "2", "36"
+GREEN, RED, YELLOW, DIM, CYAN = "32", "31", "33", "2", "36"
 ANSI_READY = None
+
+
+class PortBindError(OSError):
+    """User-facing preview port binding failure."""
 
 
 class PreviewServer(ThreadingHTTPServer):
@@ -266,9 +276,190 @@ def ensure_dependencies():
         raise SystemExit(subprocess.call([str(interpreter), str(Path(__file__).resolve()), *sys.argv[1:]], cwd=ROOT))
 
 
+def is_port_in_use_error(error):
+    return error.errno == errno.EADDRINUSE or getattr(error, "winerror", None) == 10048
+
+
+def _path_parts(token):
+    return [part for part in re.split(r"[\\/]+", token) if part]
+
+
+def _valid_dir_name(name):
+    return bool(name) and name not in (".", "..") and not name.endswith(":")
+
+
+def _same_path(raw_path, target):
+    if "/" not in raw_path and "\\" not in raw_path:
+        return False
+    try:
+        candidate = Path(raw_path)
+        return candidate.is_absolute() and candidate.resolve() == target
+    except OSError:
+        return False
+
+
+def identify_preview_site(command_line):
+    """Extract the occupied site name when a command line runs another repo's preview.py."""
+    if not command_line:
+        return None
+    try:
+        tokens = shlex.split(command_line, posix=False)
+    except ValueError:
+        tokens = command_line.split()
+    tokens = [token.strip("\"'") for token in tokens if token.strip("\"'")]
+    preview_tokens = [token for token in tokens if _path_parts(token) and _path_parts(token)[-1].lower() == "preview.py"]
+    if not preview_tokens:
+        return None
+    self_script = (ROOT / "preview.py").resolve()
+    for token in preview_tokens:
+        if _same_path(token, self_script):
+            return SITE_NAME
+        parts = _path_parts(token)
+        if len(parts) >= 2 and _valid_dir_name(parts[-2]):
+            return parts[-2]
+    self_venv = (ROOT / ".venv").resolve()
+    for token in tokens:
+        parts = _path_parts(token)
+        for index, part in enumerate(parts):
+            if part.lower() == ".venv" and index > 0 and _valid_dir_name(parts[index - 1]):
+                prefix = ("/" if token.startswith("/") else "") + "/".join(parts[:index + 1])
+                if _same_path(prefix, self_venv):
+                    return SITE_NAME
+                return parts[index - 1]
+    return None
+
+
+def _find_listening_pid_windows(port):
+    result = subprocess.run(
+        ["netstat", "-ano", "-p", "TCP"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3,
+    )
+    if result.returncode != 0:
+        return None
+    fallback_pid = None
+    loopback = f"127.0.0.1:{port}"
+    wildcard = f"0.0.0.0:{port}"
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+            continue
+        local = parts[1]
+        if local not in (loopback, wildcard):
+            continue
+        try:
+            pid = int(parts[4])
+        except ValueError:
+            continue
+        if pid <= 0:
+            continue
+        if local == loopback:
+            return pid
+        if fallback_pid is None:
+            fallback_pid = pid
+    return fallback_pid
+
+
+def _query_windows_process(pid):
+    script = (
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+        f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; "
+        "if ($p) { [PSCustomObject]@{name=$p.Name; cmdline=$p.CommandLine} | ConvertTo-Json -Compress }"
+    )
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None, ""
+    data = json.loads(result.stdout)
+    if not isinstance(data, dict):
+        return None, ""
+    return (data.get("name") or "").strip() or None, (data.get("cmdline") or "").strip()
+
+
+def _inspect_port_occupant_posix(port):
+    probe = subprocess.run(
+        ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3,
+    )
+    if probe.returncode != 0:
+        return None
+    pid = None
+    for line in probe.stdout.splitlines():
+        try:
+            candidate = int(line.strip())
+        except ValueError:
+            continue
+        if candidate > 0:
+            pid = candidate
+            break
+    if not pid:
+        return None
+    comm = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "comm="],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3,
+    )
+    args = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "args="],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3,
+    )
+    raw_name = comm.stdout.strip() if comm.returncode == 0 else ""
+    proc_name = Path(raw_name).name if raw_name else None
+    cmdline = args.stdout.strip() if args.returncode == 0 else ""
+    return (pid, proc_name, cmdline) if proc_name else None
+
+
+def inspect_port_occupant(port):
+    """Best-effort lookup of the process listening on a conflicting local port."""
+    try:
+        if sys.platform == "win32":
+            pid = _find_listening_pid_windows(port)
+            if not pid:
+                return None
+            proc_name, cmdline = _query_windows_process(pid)
+            return (pid, proc_name, cmdline) if proc_name else None
+        return _inspect_port_occupant_posix(port)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def format_port_conflict(port, occupant):
+    if not occupant:
+        return f"端口 {port} 已被占用（无法识别占用进程）"
+    pid, proc_name, command_line = occupant
+    if not pid or not proc_name:
+        return f"端口 {port} 已被占用（无法识别占用进程）"
+    site = identify_preview_site(command_line)
+    if site:
+        return f"端口 {port} 已被占用：{site} 本地预览（{proc_name}，PID {pid}）"
+    return f"端口 {port} 已被占用：{proc_name}（PID {pid}）"
+
+
+def bind_preview_server(requested_port, handler):
+    """Bind the preview server; default startup falls back to an OS-assigned port on conflict."""
+    if requested_port is not None:
+        try:
+            return PreviewServer(("127.0.0.1", requested_port), handler), None
+        except OSError as error:
+            if requested_port > 0 and is_port_in_use_error(error):
+                conflict = format_port_conflict(requested_port, inspect_port_occupant(requested_port))
+                raise PortBindError(f"{conflict}\n请停止占用该端口的进程，或改用其他 --port 参数重试。") from error
+            raise PortBindError(f"Cannot use port {requested_port}: {error}. Stop the existing preview or use --port.") from error
+    try:
+        return PreviewServer(("127.0.0.1", DEFAULT_PORT), handler), None
+    except OSError as error:
+        if not is_port_in_use_error(error):
+            raise PortBindError(f"Cannot use port {DEFAULT_PORT}: {error}. Stop the existing preview or use --port.") from error
+        conflict = format_port_conflict(DEFAULT_PORT, inspect_port_occupant(DEFAULT_PORT))
+        try:
+            return PreviewServer(("127.0.0.1", 0), handler), conflict
+        except OSError as fallback_error:
+            raise PortBindError(f"{conflict}\n无法分配可用端口：{fallback_error}") from fallback_error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int, default=None, help=f"Port to listen on (default: {DEFAULT_PORT}; auto-fallback if busy; 0 for ephemeral)")
     parser.add_argument("--build-only", action="store_true", help="Build and verify without starting a server")
     parser.add_argument("--output", type=Path, default=SITE, help="Build destination (build-only)")
     if hasattr(site_build, "configure_parser"):
@@ -289,16 +480,24 @@ def main():
         return
     if args.output.resolve() != SITE.resolve():
         parser.error("--output requires --build-only")
+    if args.port is not None and not (0 <= args.port <= 65535):
+        parser.error("--port must be between 0 and 65535")
     handler = partial(PreviewHandler, directory=str(SITE))
     try:
-        server = PreviewServer(("127.0.0.1", args.port), handler)
-    except OSError as error:
-        parser.exit(1, f"Cannot use port {args.port}: {error}. Stop the existing preview or use --port.\n")
+        server, conflict_notice = bind_preview_server(args.port, handler)
+    except PortBindError as error:
+        parser.exit(1, f"{error}\n")
     with server:
+        actual_port = server.server_address[1]
+        url = f"http://127.0.0.1:{actual_port}/"
         previous = source_state()
         if not rebuild(initial=True, options=args, destination=args.output) and not (SITE / "index.html").is_file():
             return 1
-        print(paint(f"{mark('→', '->')} http://127.0.0.1:{args.port}/", CYAN), flush=True)
+        if conflict_notice:
+            print(paint(conflict_notice, YELLOW), flush=True)
+            print(paint(f"{SITE_NAME} 已切换到 {url}", CYAN), flush=True)
+        else:
+            print(paint(f"{mark('→', '->')} {SITE_NAME} {url}", CYAN), flush=True)
         print(paint("  保存文件后自动生成，浏览器需手动刷新。 / Saving rebuilds the site; refresh the browser manually.", DIM), flush=True)
         print(paint("  按 Ctrl+C 停止。 / Press Ctrl+C to stop.", DIM), flush=True)
         worker = Thread(target=server.serve_forever, daemon=True)
