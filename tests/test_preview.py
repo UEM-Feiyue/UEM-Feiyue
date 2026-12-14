@@ -62,10 +62,10 @@ class PreviewTests(unittest.TestCase):
                 return ([], [])
 
             with patch.object(preview, "ROOT", root), patch.object(preview, "SITE", root / "_site"):
-                with patch.object(preview.site_build, "build", side_effect=broken_link):
+                with patch.object(preview.scripts.build, "build", side_effect=broken_link):
                     with self.assertRaisesRegex(ValueError, "missing local resource"):
                         preview.build()
-                with patch.object(preview.site_build, "build", side_effect=ValueError("invalid content")):
+                with patch.object(preview.scripts.build, "build", side_effect=ValueError("invalid content")):
                     with self.assertRaises(ValueError):
                         preview.build()
             self.assertEqual((root / "_site/index.html").read_text(), "last good build")
@@ -92,7 +92,7 @@ class PreviewTests(unittest.TestCase):
                     errors.append(error)
 
             with patch.object(preview, "ROOT", root), patch.object(preview, "SITE", root / "_site"), \
-                    patch.object(preview.site_build, "build", side_effect=assemble):
+                    patch.object(preview.scripts.build, "build", side_effect=assemble):
                 worker = Thread(target=run_build)
                 try:
                     with preview.SERVING_LOCK:
@@ -113,14 +113,14 @@ class PreviewTests(unittest.TestCase):
                 return rename(path, destination)
 
             with patch.object(preview, "ROOT", root), patch.object(preview, "SITE", root / "_site"), \
-                    patch.object(preview.site_build, "build", side_effect=assemble), \
+                    patch.object(preview.scripts.build, "build", side_effect=assemble), \
                     patch.object(Path, "rename", fail_staged):
                 with self.assertRaises(OSError):
                     preview.build()
             self.assertEqual((root / "_site/index.html").read_text(), "new build")
 
     def test_build_refuses_source_and_ancestor_destinations(self):
-        with patch.object(preview.site_build, "build") as render:
+        with patch.object(preview.scripts.build, "build") as render:
             for path in (preview.ROOT, preview.ROOT.parent, preview.ROOT / "assets"):
                 with self.subTest(path=path), self.assertRaises(ValueError):
                     preview.build(destination=path)
@@ -158,8 +158,8 @@ class PreviewTests(unittest.TestCase):
 
     def test_source_watch_tracks_sources_only_and_recovers_after_failure(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(preview, "ROOT", Path(directory)), \
-                patch.object(preview.site_build, "SOURCE_FILES", ("robots.txt",)), \
-                patch.object(preview.site_build, "SOURCE_DIRS", ("content",)):
+                patch.object(preview.scripts.build, "SOURCE_FILES", ("robots.txt",)), \
+                patch.object(preview.scripts.build, "SOURCE_DIRS", ("content",)):
             root = Path(directory)
             for folder in ("content", "assets", "scripts", "_site", ".venv", ".git"):
                 (root / folder).mkdir(parents=True, exist_ok=True)
@@ -275,6 +275,19 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(attempts, [("127.0.0.1", 8765)])
         self.assertIn("node.exe", err)
+
+    def test_help_and_dependency_check_work_without_third_party_packages(self):
+        script = str(Path(preview.__file__).resolve())
+        help_run = subprocess.run([preview.sys.executable, "-S", "-B", script, "--help"],
+                                  capture_output=True, encoding="utf-8", errors="replace")
+        self.assertEqual(help_run.returncode, 0, help_run.stderr)
+        self.assertIn("usage:", help_run.stdout)
+        self.assertEqual(help_run.stderr, "")
+
+        deps_run = subprocess.run([preview.sys.executable, "-S", "-B", script, "--check-dependencies"],
+                                  capture_output=True, encoding="utf-8", errors="replace")
+        self.assertEqual(deps_run.returncode, 1)
+        self.assertEqual(deps_run.stderr, "")
 
 
 if __name__ == "__main__":

@@ -4,8 +4,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
-from threading import Thread
-from urllib.parse import urljoin
+from threading import Event, Thread
+from urllib.parse import urljoin, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -16,10 +16,18 @@ from preview import PreviewHandler
 
 
 class Handler(SimpleHTTPRequestHandler):
+    script_gate = Event()
+    script_gate.set()
+
     def translate_path(self, path):
         if path.startswith(PREFIX + "/"):
             path = path[len(PREFIX):]
         return super().translate_path(path)
+
+    def do_GET(self):
+        if urlsplit(self.path).path.endswith("/assets/js/site.js"):
+            self.script_gate.wait(timeout=10)
+        super().do_GET()
 
     def log_request(self, *args):
         pass
@@ -146,6 +154,66 @@ def check_no_js_fallback(browser, base, articles):
         if route == "/":
             assert page.locator(".article-item:visible").count() == len(articles)
     context.close()
+
+
+def check_navigation_and_early_category(browser, base, articles):
+    context = browser.new_context(reduced_motion="no-preference")
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    Handler.script_gate.clear()
+    try:
+        page.goto(base + "/?category=kaoyan", wait_until="commit")
+        page.wait_for_selector("#archive-intro")
+        assert page.evaluate("""() => ({
+            active: document.querySelector('#category-nav [aria-current="page"]')?.dataset.category,
+            homeHidden: document.querySelector('#home-intro').hidden,
+            archiveHidden: document.querySelector('#archive-intro').hidden,
+            heading: document.querySelector('#stories-heading').textContent
+        })""") == {"active": "kaoyan", "homeHidden": True, "archiveHidden": False, "heading": "考研经历"}
+        Handler.script_gate.set()
+        page.wait_for_load_state("networkidle")
+
+        # Archive -> article -> archive link with early category before versioned site.js
+        page.locator(".article-item:visible h3 a").first.click()
+        page.wait_for_selector(".article-body")
+        Handler.script_gate.clear()
+        page.locator(".article-back").click(no_wait_after=True)
+        page.wait_for_url("**/?category=kaoyan", wait_until="commit")
+        page.wait_for_selector("#archive-intro")
+        assert page.locator('#category-nav [aria-current="page"]').get_attribute("data-category") == "kaoyan"
+        assert page.locator("#home-intro").is_hidden()
+    finally:
+        Handler.script_gate.set()
+    page.wait_for_load_state("networkidle")
+
+    # Category Back/Forward preserves URL, active category, and visible results
+    career_count = sum(a["category"] == "career" for a in articles)
+    page.goto(base + "/?view=all", wait_until="networkidle")
+    page.evaluate("window.__sameDocument = true")
+    page.locator('#category-nav [data-category="career"]').click()
+    page.wait_for_function("document.querySelector('#category-nav [aria-current=page]')?.dataset.category === 'career'")
+    assert page.evaluate("window.__sameDocument")
+    assert page.url.endswith("?category=career")
+    assert page.locator(".article-item:visible").count() == career_count
+
+    page.locator('#category-nav [data-category="all"]').click()
+    page.wait_for_function("document.querySelector('#category-nav [aria-current=page]')?.dataset.category === 'all'")
+    assert page.url.endswith("?view=all")
+    assert page.locator(".article-item:visible").count() == len(articles)
+
+    page.go_back()
+    page.wait_for_function("document.querySelector('#category-nav [aria-current=page]')?.dataset.category === 'career'")
+    assert page.url.endswith("?category=career")
+    assert page.locator(".article-item:visible").count() == career_count
+
+    page.go_forward()
+    page.wait_for_function("document.querySelector('#category-nav [aria-current=page]')?.dataset.category === 'all'")
+    assert page.url.endswith("?view=all")
+    assert page.locator(".article-item:visible").count() == len(articles)
+    assert not errors, errors
+    context.close()
+    print("Chromium early category, archive-article-archive, and Back/Forward passed")
 
 
 def check_submission_and_preview_parity(browser, base):
@@ -337,6 +405,7 @@ def main():
             try:
                 check_routes_and_metadata(browser, base, articles)
                 check_reading_filtering_and_search(browser, base, articles)
+                check_navigation_and_early_category(browser, base, articles)
                 check_no_js_fallback(browser, base, articles)
                 check_submission_and_preview_parity(browser, base)
             finally:

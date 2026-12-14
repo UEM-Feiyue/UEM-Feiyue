@@ -20,7 +20,7 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
-from scripts import build as site_build
+import scripts.build
 
 ROOT = Path(__file__).resolve().parent
 SITE = ROOT / "_site"
@@ -155,10 +155,10 @@ def build(options=None, destination=None):
     with tempfile.TemporaryDirectory(prefix=".preview-", dir=destination.parent) as directory:
         candidate = Path(directory)
         staged = candidate / "site"
-        summary = site_build.build(ROOT, staged, options or argparse.Namespace())
+        summary = scripts.build.build(ROOT, staged, options or argparse.Namespace())
         from scripts.verify import verify
         for page in staged.rglob("*.html"):
-            page.write_text(site_build.version_assets(page.read_text(encoding="utf-8"), staged), encoding="utf-8")
+            page.write_text(scripts.build.version_assets(page.read_text(encoding="utf-8"), staged), encoding="utf-8")
         verify(staged)
         (staged / ".nojekyll").touch()
         with SERVING_LOCK:
@@ -177,8 +177,8 @@ def build(options=None, destination=None):
 
 
 def source_state():
-    files = [ROOT / name for name in ("preview.py", "requirements.txt", *site_build.SOURCE_FILES)]
-    for folder in ("assets", "scripts", *site_build.SOURCE_DIRS):
+    files = [ROOT / name for name in ("preview.py", "requirements.txt", *scripts.build.SOURCE_FILES)]
+    for folder in ("assets", "scripts", *scripts.build.SOURCE_DIRS):
         files.extend((ROOT / folder).rglob("*"))
     state = {}
     for path in files:
@@ -350,8 +350,8 @@ def main():
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--build-only", action="store_true", help="Build and verify without starting a server")
     parser.add_argument("--output", type=Path, default=SITE, help="Build destination (build-only)")
-    if hasattr(site_build, "configure_parser"):
-        site_build.configure_parser(parser)
+    if hasattr(scripts.build, "configure_parser"):
+        scripts.build.configure_parser(parser)
     parser.add_argument(CHECK_FLAG, action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.check_dependencies:

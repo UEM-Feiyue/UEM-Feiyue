@@ -1,14 +1,39 @@
 """Build, Markdown rendering, and metadata invariants."""
+from html.parser import HTMLParser
 import json
 import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
 
 from scripts import build
 from scripts.markdown_render import render_markdown
 from scripts.site_metadata import Metadata, generate, site_origin, verify_metadata
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class TagCollector(HTMLParser):
+    def __init__(self, source):
+        super().__init__(convert_charrefs=True)
+        self.tags = []
+        self.script_texts = []
+        self._in_script = False
+        self.feed(source)
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, dict(attrs)))
+        if tag == "script":
+            self._in_script = True
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self._in_script = False
+
+    def handle_data(self, data):
+        if self._in_script:
+            self.script_texts.append(data)
 
 
 class BuildTests(unittest.TestCase):
@@ -24,11 +49,14 @@ class BuildTests(unittest.TestCase):
         meta = {"category": "overseas", "author": "张同学", "year": "2026", "destination": "香港中文大学"}
         body = "## 第一章\n\n正文\n\n## 第二章\n\n<script>alert(1)</script>"
         page = build.render(meta, body, "articles/sample.html")
-        self.assertIn('data-pagefind-body', page)
-        self.assertNotIn('data-pagefind-ignore', page)
-        self.assertIn('<details class="article-toc">', page)
-        self.assertIn('../assets/icons/favicon.svg', page)
-        self.assertNotIn("<script>alert(1)</script>", page)
+        parsed = TagCollector(page)
+        self.assertTrue(any("data-pagefind-body" in attrs for _, attrs in parsed.tags))
+        self.assertFalse(any("data-pagefind-ignore" in attrs for _, attrs in parsed.tags))
+        self.assertTrue(any(tag == "details" and "article-toc" in attrs.get("class", "").split()
+                            for tag, attrs in parsed.tags))
+        self.assertTrue(any(tag == "link" and attrs.get("href") == "../assets/icons/favicon.svg"
+                            for tag, attrs in parsed.tags))
+        self.assertFalse(any("alert(1)" in text for text in parsed.script_texts))
 
     def test_schema_required_fields_limits_and_patterns_are_enforced(self):
         meta = {"category": "career", "author": "Test author", "year": "2026",
@@ -41,7 +69,7 @@ class BuildTests(unittest.TestCase):
                     body = "" if field["name"] == "body" else "Article body"
                     if field["name"] != "body":
                         values.pop(field["name"], None)
-                    source.write_text("---\n" + build.yaml.safe_dump(values) + "---\n" + body, encoding="utf-8")
+                    source.write_text("---\n" + yaml.safe_dump(values) + "---\n" + body, encoding="utf-8")
                     with self.subTest(missing=field["name"]), self.assertRaises(ValueError):
                         build.parse(source)
                 if field.get("maxLength"):
@@ -50,12 +78,12 @@ class BuildTests(unittest.TestCase):
                     body = excessive if field["name"] == "body" else "Body"
                     if field["name"] != "body":
                         values[field["name"]] = excessive
-                    source.write_text("---\n" + build.yaml.safe_dump(values) + "---\n" + body, encoding="utf-8")
+                    source.write_text("---\n" + yaml.safe_dump(values) + "---\n" + body, encoding="utf-8")
                     with self.subTest(limit=field["name"]), self.assertRaises(ValueError):
                         build.parse(source)
             for category, year in (("unknown", "2026"), ("career", "abcd"), ("career", True)):
                 values = {"category": category, "year": year, "author": "Test", "destination": "Example"}
-                source.write_text("---\n" + build.yaml.safe_dump(values) + "---\nBody", encoding="utf-8")
+                source.write_text("---\n" + yaml.safe_dump(values) + "---\nBody", encoding="utf-8")
                 with self.subTest(category=category, year=year), self.assertRaises(ValueError):
                     build.parse(source)
 
@@ -80,7 +108,10 @@ class BuildTests(unittest.TestCase):
             (root / "assets/css").mkdir(parents=True)
             (root / "assets/css/site.css").write_text("body{}", encoding="utf-8")
             result = build.version_assets('<link rel="stylesheet" href="./assets/css/site.css">', root)
-            self.assertRegex(result, r'href="\./assets/css/site\.css\?v=[0-9a-f]{12}"')
+            parsed = TagCollector(result)
+            links = [attrs.get("href", "") for tag, attrs in parsed.tags if tag == "link"]
+            self.assertEqual(len(links), 1)
+            self.assertRegex(links[0], r"^\./assets/css/site\.css\?v=[0-9a-f]{12}$")
 
 
 class MarkdownRenderTests(unittest.TestCase):

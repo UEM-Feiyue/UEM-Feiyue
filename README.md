@@ -20,10 +20,12 @@ python preview.py                  # 启动本地预览（http://127.0.0.1:8765/
 python preview.py --build-only     # 仅验证并构建静态产物到 _site/
 python -m unittest discover -s tests -t . -p 'test_*.py' -v
 node --test tests/worker.test.mjs
+python -m pip install -r requirements-dev.txt
+python -m playwright install chromium webkit
 python tests/browser_smoke.py      # 界面与交互回归检查
 ```
 
-首次运行 `preview.py` 会按需安装项目依赖到 `.venv/`。
+首次运行 `preview.py` 会按需安装基础构建依赖到 `.venv/`；浏览器回归测试需要额外安装 `requirements-dev.txt` 与 Playwright 浏览器。
 
 ## 构建、发布与元数据
 

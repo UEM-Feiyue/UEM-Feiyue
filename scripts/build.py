@@ -10,9 +10,6 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-import yaml
-from scripts.markdown_render import render_markdown
-
 ROOT = Path(__file__).resolve().parents[1]
 CONTENT = ROOT / "content"
 OUTPUT = ROOT / "articles"
@@ -28,6 +25,7 @@ def display_year(value):
     value = str(value).strip()
     return value + (" " + YEAR_SUFFIX if re.fullmatch(r"[0-9]{4}", value) else "")
 def parse(path):
+    import yaml
     source = path.read_text(encoding="utf-8")
     match = re.match(r"\A---\s*\n(.*?)\n---\s*\n(.*)\Z", source, re.S)
     if not match:
@@ -100,6 +98,7 @@ def shared_chrome(source, page, prefix="./", category=None):
 
 
 def render(meta, body, url):
+    from scripts.markdown_render import render_markdown
     clean = render_markdown(body)
     byline = " · ".join(html.escape(display_year(meta[k]) if k == "year" else str(meta[k])) for k in ("author", "year", "college", "major") if meta.get(k))
     headings = re.findall(r'<h([23]) id="([^"]+)">(.+?)</h[23]>', clean)

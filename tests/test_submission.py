@@ -1,9 +1,13 @@
 """Submission import contract tests; no GitHub credentials or network required."""
 import base64
+import contextlib
+import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
@@ -65,6 +69,30 @@ class SubmissionImportTests(unittest.TestCase):
             mutate(event)
             with self.assertRaises(ValueError):
                 module.decode_issue(event["issue"], PEM)
+
+    def test_route_cli_outputs_signed_team_and_refuses_invalid_signature(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event_file = root / "event.json"
+            output_file = root / "github_output.txt"
+            event_file.write_text(json.dumps(fixture(), ensure_ascii=False), encoding="utf-8")
+            env = {"GITHUB_EVENT_PATH": str(event_file), "GITHUB_OUTPUT": str(output_file), "UEM_APP_PRIVATE_KEY": PEM}
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(module.sys, "argv", ["import_completed_submission.py", "--route"]), \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout:
+                module.main()
+            self.assertEqual(output_file.read_text(encoding="utf-8"), "team=career-reviewers\n")
+            self.assertIn("career-reviewers", stdout.getvalue())
+
+            tampered = fixture()
+            tampered["issue"]["body"] = tampered["issue"]["body"].replace(" -->", "A -->")
+            event_file.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+            output_file.write_text("", encoding="utf-8")
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(module.sys, "argv", ["import_completed_submission.py", "--route"]):
+                with self.assertRaises(ValueError):
+                    module.main()
+            self.assertEqual(output_file.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":
