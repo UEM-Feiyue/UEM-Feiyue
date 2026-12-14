@@ -58,7 +58,7 @@ class SubmissionBuildTests(unittest.TestCase):
     def test_pagefind_indexing_and_sidebar_chrome(self):
         homepage = (ROOT / "index.html").read_text(encoding="utf-8")
         submission = (ROOT / "submit.html").read_text(encoding="utf-8")
-        renderer = (ROOT / "scripts/site_build.py").read_text(encoding="utf-8")
+        renderer = (ROOT / "scripts/build.py").read_text(encoding="utf-8")
         article = build.render({"category": "career", "author": "同学", "year": "2026", "destination": "企业"}, "## 搜索正文", "articles/sample.html")
         for html_source in (homepage, submission):
             self.assertIn("<body data-pagefind-ignore>", html_source)
