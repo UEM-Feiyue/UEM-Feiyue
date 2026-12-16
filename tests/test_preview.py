@@ -8,9 +8,11 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import tempfile
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 import unittest
 from unittest.mock import patch
 
@@ -40,16 +42,53 @@ class PreviewTests(unittest.TestCase):
     def test_startup_failure_serves_last_good_site_and_watches(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            self.preview_root(root)
-            with patch.object(preview, "ROOT", root), patch.object(preview, "SITE", root / "_site"), \
-                    patch.object(preview.sys, "argv", ["preview.py", "--port", "0"]), \
-                    patch.object(preview, "ensure_dependencies"), \
-                    patch.object(preview, "rebuild", return_value=False), \
-                    patch.object(preview, "watch", side_effect=KeyboardInterrupt) as watch, \
-                    contextlib.redirect_stdout(io.StringIO()):
-                preview.main()
-            watch.assert_called_once()
-            self.assertEqual((root / "_site/index.html").read_text(), "last good build")
+            shutil.copy2(preview.ROOT / "preview.py", root / "preview.py")
+            shutil.copytree(preview.ROOT / "scripts", root / "scripts",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for folder in ("assets", "content", "data", "_site"):
+                (root / folder).mkdir()
+            for name in preview.scripts.build.SOURCE_FILES:
+                (root / name).write_text("source", encoding="utf-8")
+            (root / "data/schema.json").write_text("{invalid json", encoding="utf-8")
+            (root / "_site/index.html").write_text("last good build", encoding="utf-8")
+            proc = subprocess.Popen(
+                [preview.sys.executable, "-B", str(root / "preview.py"), "--port", "0"],
+                cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, "PYTHONUNBUFFERED": "1"},
+            )
+            watchdog = Timer(10, proc.kill)
+            watchdog.start()
+            lines, match = [], None
+            try:
+                for line in proc.stdout:
+                    lines.append(line)
+                    match = re.search(r"http://127\.0\.0\.1:(\d+)/", line)
+                    if match:
+                        break
+                output = "".join(lines)
+                self.assertIsNotNone(match, output)
+                self.assertIn("JSONDecodeError", output)
+                self.assertIn("Build failed", output)
+                connection = http.client.HTTPConnection("127.0.0.1", int(match.group(1)), timeout=5)
+                try:
+                    connection.request("GET", "/index.html")
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, HTTPStatus.OK)
+                    self.assertEqual(response.read(), b"last good build")
+                finally:
+                    connection.close()
+                self.assertIsNone(proc.poll())
+            finally:
+                watchdog.cancel()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                proc.stdout.close()
+            self.assertEqual((root / "_site/index.html").read_text(encoding="utf-8"), "last good build")
 
     def test_failed_or_invalid_build_keeps_last_good_site(self):
         with tempfile.TemporaryDirectory() as directory:

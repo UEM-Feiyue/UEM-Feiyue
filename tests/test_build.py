@@ -63,7 +63,7 @@ class BuildTests(unittest.TestCase):
                 "college": "Example college", "major": "Example major", "destination": "Example"}
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "test.md"
-            for field in build.SCHEMA["fields"]:
+            for field in build.load_schema()["fields"]:
                 if field.get("required"):
                     values = dict(meta)
                     body = "" if field["name"] == "body" else "Article body"
@@ -100,7 +100,7 @@ class BuildTests(unittest.TestCase):
             categories.add(meta["category"])
             rendered = build.render(meta, body, "articles/" + path.stem + ".html")
             self.assertEqual(rendered.count('<span class="demo-badge">演示</span>'), 1)
-        self.assertEqual(categories, set(build.CATEGORIES))
+        self.assertEqual(categories, {item["id"] for item in build.load_schema()["categories"]})
 
     def test_version_assets_hashes_local_css_and_js(self):
         with tempfile.TemporaryDirectory() as directory:

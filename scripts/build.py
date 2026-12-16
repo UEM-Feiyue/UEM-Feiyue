@@ -16,16 +16,23 @@ OUTPUT = ROOT / "articles"
 INDEX = ROOT / "data" / "articles.json"
 SOURCE_FILES = ("index.html", "submit.html", "community.html")
 SOURCE_DIRS = ("content", "data")
-SCHEMA = json.loads((ROOT / "data" / "schema.json").read_text(encoding="utf-8"))
-CATEGORIES = {item["id"]: item["label"] for item in SCHEMA["categories"]}
-YEAR_SUFFIX = next(field.get("suffix", "") for field in SCHEMA["fields"] if field["name"] == "year")
 
 
-def display_year(value):
+def load_schema():
+    return json.loads((ROOT / "data" / "schema.json").read_text(encoding="utf-8"))
+
+
+def display_year(value, schema=None):
+    schema = schema or load_schema()
+    year_suffix = next(field.get("suffix", "") for field in schema["fields"] if field["name"] == "year")
     value = str(value).strip()
-    return value + (" " + YEAR_SUFFIX if re.fullmatch(r"[0-9]{4}", value) else "")
-def parse(path):
+    return value + (" " + year_suffix if re.fullmatch(r"[0-9]{4}", value) else "")
+
+
+def parse(path, schema=None):
     import yaml
+    schema = schema or load_schema()
+    categories = {item["id"]: item["label"] for item in schema["categories"]}
     source = path.read_text(encoding="utf-8")
     match = re.match(r"\A---\s*\n(.*?)\n---\s*\n(.*)\Z", source, re.S)
     if not match:
@@ -34,10 +41,10 @@ def parse(path):
     if not isinstance(meta, dict):
         raise ValueError(f"{path}: invalid metadata")
     body = match.group(2).strip()
-    if meta.get("category") not in CATEGORIES:
+    if meta.get("category") not in categories:
         raise ValueError(f"{path}: unknown category {meta.get('category')}")
     values = dict(meta, body=body)
-    for field in SCHEMA["fields"]:
+    for field in schema["fields"]:
         name = field["name"]
         value = values.get(name, "")
         if not isinstance(value, (str, int)) or isinstance(value, bool):
@@ -62,8 +69,9 @@ def display_title(meta):
     return title + (" · " + program if program else "")
 
 
-def shared_chrome(source, page, prefix="./", category=None):
+def shared_chrome(source, page, prefix="./", category=None, schema=None):
     """Reuse the homepage's navigation/header/footer without a separate UI framework."""
+    schema = schema or load_schema()
     home = (ROOT / "index.html").read_text(encoding="utf-8")
     icon_pattern = r'<link rel="(?:icon|apple-touch-icon|manifest)"[^>]*>'
     icons = '\n'.join(re.findall(icon_pattern, home))
@@ -72,7 +80,7 @@ def shared_chrome(source, page, prefix="./", category=None):
     sidebar = re.search(r'<aside class="sidebar".*?</aside>', home, re.S)[0]
     links = [f'<a href="{prefix}" data-view="home">首页</a>',
              f'<a href="{prefix}?view=all" data-category="all">全部经历</a>']
-    for item in SCHEMA["categories"]:
+    for item in schema["categories"]:
         selected = ' aria-current="page"' if category == item["id"] else ''
         links.append(f'<a href="{prefix}?category={quote(item["id"])}" data-category="{html.escape(item["id"], quote=True)}" data-category-label="{html.escape(item["label"], quote=True)}" data-category-description="{html.escape(item["description"], quote=True)}"{selected}>{html.escape(item["label"])}</a>')
     links.append(f'<a href="{prefix}submit.html" class="nav-contribute"' + (' aria-current="page"' if page == "submit" else '') + '>投稿分享 <span class="link-arrow" aria-hidden="true"></span></a>')
@@ -81,7 +89,7 @@ def shared_chrome(source, page, prefix="./", category=None):
     header = re.search(r'<header class="topbar"[^>]*>.*?</header>', home, re.S)[0]
     footer = re.search(r'<footer class="site-footer".*?</footer>', home, re.S)[0]
     footer_links = f'<a href="{prefix}?view=all">全部经历</a>' + ''.join(
-        f'<a href="{prefix}?category={quote(item["id"])}">{html.escape(item["label"])}</a>' for item in SCHEMA["categories"])
+        f'<a href="{prefix}?category={quote(item["id"])}">{html.escape(item["label"])}</a>' for item in schema["categories"])
     footer_links += f'<a href="{prefix}submit.html">投稿分享</a><a href="{prefix}community.html">共建与联系</a>'
     footer = re.sub(r'(<nav class="footer-links"[^>]*>).*?(</nav>)', lambda m: m[1] + footer_links + m[2], footer, flags=re.S)
     footer = footer.replace('class="footer-copyright" href="./community.html"', f'class="footer-copyright" href="{prefix}community.html"')
@@ -97,26 +105,28 @@ def shared_chrome(source, page, prefix="./", category=None):
     return source
 
 
-def render(meta, body, url):
+def render(meta, body, url, schema=None):
     from scripts.markdown_render import render_markdown
+    schema = schema or load_schema()
+    categories = {item["id"]: item["label"] for item in schema["categories"]}
     clean = render_markdown(body)
-    byline = " · ".join(html.escape(display_year(meta[k]) if k == "year" else str(meta[k])) for k in ("author", "year", "college", "major") if meta.get(k))
+    byline = " · ".join(html.escape(display_year(meta[k], schema) if k == "year" else str(meta[k])) for k in ("author", "year", "college", "major") if meta.get(k))
     headings = re.findall(r'<h([23]) id="([^"]+)">(.+?)</h[23]>', clean)
     toc = '<details class="article-toc"><summary>本页目录</summary><div class="article-toc-panel"><div class="article-toc-clip"><ul>' + ''.join(f'<li class="toc-depth-{level}"><a href="#{html.escape(anchor, quote=True)}">{text}</a></li>' for level, anchor, text in headings) + '</ul></div></div></details>' if len(headings) >= 2 else ''
     demo = '<span class="demo-badge">演示</span>' if meta.get('demo') is True else ''
     contact = f'<aside class="article-contact"><strong>联系作者</strong><p>{html.escape(str(meta["contact"]))}</p></aside>' if meta.get("contact") else ""
-    source = shared_chrome((ROOT / "index.html").read_text(encoding="utf-8"), "article", "../", meta["category"])
+    source = shared_chrome((ROOT / "index.html").read_text(encoding="utf-8"), "article", "../", meta["category"], schema)
     source = source.replace("<body data-pagefind-ignore>", "<body>", 1)
     title = html.escape(display_title(meta))
     source = re.sub(r'<title>.*?</title>', lambda _: f'<title>{title} · UEM Feiyue</title>', source, count=1, flags=re.S)
     description = html.escape(str(meta.get("excerpt") or display_title(meta)), quote=True)
     source = re.sub(r'<meta name="description"[^>]*>', lambda _: f'<meta name="description" content="{description}">', source, count=1)
-    content = f'<article class="article-page"><a class="article-back" href="../?category={quote(str(meta["category"]))}"><span class="link-arrow link-arrow-left" aria-hidden="true"></span> 返回{html.escape(CATEGORIES[meta["category"]])}</a><h1 data-pagefind-meta="title">{title}</h1>{demo}<p class="article-byline" data-pagefind-meta="byline">{byline}</p>{toc}<div class="article-body" data-pagefind-body>{clean}</div>{contact}</article>'
+    content = f'<article class="article-page"><a class="article-back" href="../?category={quote(str(meta["category"]))}"><span class="link-arrow link-arrow-left" aria-hidden="true"></span> 返回{html.escape(categories[meta["category"]])}</a><h1 data-pagefind-meta="title">{title}</h1>{demo}<p class="article-byline" data-pagefind-meta="byline">{byline}</p>{toc}<div class="article-body" data-pagefind-body>{clean}</div>{contact}</article>'
     return re.sub(r'(<main[^>]*>).*?(</main>)', lambda m: m[1] + content + m[2], source, count=1, flags=re.S)
 
 
-def render_home(entries):
-    source = shared_chrome((ROOT / "index.html").read_text(encoding="utf-8"), "index")
+def render_home(entries, schema=None):
+    source = shared_chrome((ROOT / "index.html").read_text(encoding="utf-8"), "index", schema=schema)
     cards = []
     for entry in entries:
         badge = '<span class="demo-badge">演示</span>' if entry["demo"] else ''
@@ -132,13 +142,14 @@ def render_home(entries):
 
 
 def main():
+    schema = load_schema()
     paths = sorted(CONTENT.rglob("*.md"))
     entries = []
     pages = {}
     for path in paths:
         if path.name == "README.md":
             continue
-        meta, body = parse(path)
+        meta, body = parse(path, schema)
         slug = path.stem
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
             raise ValueError(f"{path}: filename must be lowercase ascii slug")
@@ -146,7 +157,7 @@ def main():
         if filename in pages:
             raise ValueError(f"duplicate article slug: {slug}")
         url = "articles/" + filename
-        pages[filename] = render(meta, body, url)
+        pages[filename] = render(meta, body, url, schema)
         entries.append({
             "demo": meta.get("demo") is True,
             "title": display_title(meta),
@@ -168,11 +179,11 @@ def main():
     for name, page in pages.items():
         (OUTPUT / name).write_text(page, encoding="utf-8")
     INDEX.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    (ROOT / "index.html").write_text(render_home(entries), encoding="utf-8")
+    (ROOT / "index.html").write_text(render_home(entries, schema), encoding="utf-8")
     submission = (ROOT / "submit.html").read_text(encoding="utf-8")
-    (ROOT / "submit.html").write_text(shared_chrome(submission, "submit"), encoding="utf-8")
+    (ROOT / "submit.html").write_text(shared_chrome(submission, "submit", schema=schema), encoding="utf-8")
     community = (ROOT / "community.html").read_text(encoding="utf-8")
-    (ROOT / "community.html").write_text(shared_chrome(community, "community"), encoding="utf-8")
+    (ROOT / "community.html").write_text(shared_chrome(community, "community", schema=schema), encoding="utf-8")
     print(f"Generated {len(entries)} articles")
 
 
